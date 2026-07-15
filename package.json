@@ -1,0 +1,14 @@
+{
+  "name": "campaign-retry-monitor",
+  "version": "1.0.0",
+  "description": "Zain adsadmin campaign - target volume reach hole auto Retry click bot",
+  "main": "campaign_retry_monitor.js",
+  "scripts": {
+    "start": "node campaign_retry_monitor.js",
+    "install-browser": "playwright install chromium"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "playwright": "^1.47.0"
+  }
+}
