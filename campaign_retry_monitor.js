@@ -1,18 +1,18 @@
 /**
  * campaign_retry_monitor.js
  * -----------------------------------------------------------
- * Ki kore: adsadmin.sd.zain.com e login kore Outreach Campaign > Generalized
- * list er "AJKER DATE" er proti campaign ROUND-ROBIN vabe check kore:
- *   1. Ekta campaign er Report page e giye Target Volume + Sms row er
- *      Successful/Failed pore, total ber kore
- *   2. total < targetVolume hole -> "pending" (kichu na kore porer campaign e jay)
- *   3. total >= targetVolume ebong Failed = 0 hole -> "done" (r kokhono check hobe na)
- *   4. total >= targetVolume kintu Failed > 0 hole -> Retry click kore "needs_retry"
- *      mark kore, sathe sathe porer campaign e chole jay (wait kore na)
- *   5. Ekbar SHOB campaign ghure asha hole (ek "round"), jodi kono ekta o "done" na
- *      hoy, tahole kichukkhon wait kore (kono ekta needs_retry thakle druto interval,
- *      na hole normal interval) abar notun round shuru hoy
- *   6. Shob campaign "done" hoya porjonto ei round cholte thake, tarpor script bondho hoy
+ * Purpose: Logs into adsadmin.sd.zain.com and checks each campaign from the 
+ * Outreach Campaign > Generalized list for "TODAY'S DATE" in a ROUND-ROBIN fashion:
+ *   1. Navigates to a campaign's Report page, reads Target Volume + Sms row 
+ *      Successful/Failed values, and calculates the total.
+ *   2. If total < targetVolume -> status is "pending" (moves to the next campaign without acting).
+ *   3. If total >= targetVolume and Failed = 0 -> status is "done" (will not be checked again).
+ *   4. If total >= targetVolume but Failed > 0 -> clicks Retry, marks as "needs_retry", 
+ *      and immediately moves to the next campaign (does not wait).
+ *   5. Once ALL campaigns have been checked ("one round"), if any campaign is not "done", 
+ *      it waits for a short duration (fast interval if any needs_retry exists, 
+ *      otherwise normal interval) before starting a new round.
+ *   6. This loop continues until all campaigns are "done", then the script terminates.
  * -----------------------------------------------------------
  */
 
@@ -33,13 +33,13 @@ const {
 } = process.env;
 
 const NORMAL_MS = (parseFloat(NORMAL_CHECK_INTERVAL_MIN) || 10) * 60 * 1000;
-// Page/network slow hole ei timeout ta .env e PAGE_TIMEOUT_MS diye barano jabe (default 60 sec)
+// If the page/network is slow, this timeout can be increased in .env using PAGE_TIMEOUT_MS (default 60 sec)
 const NAV_TIMEOUT = parseInt(process.env.PAGE_TIMEOUT_MS, 10) || 60000;
 const RETRY_MS = (parseFloat(RETRY_CHECK_INTERVAL_MIN) || 1) * 60 * 1000;
 const logFilePath = path.resolve(LOG_FILE || './campaign_retry.log');
 const storageStatePath = path.resolve(STORAGE_STATE_FILE || './auth_state.json');
 
-// Table row er jonno j koyekta selector try kora hobe (page onujayi kono ekta match korbe)
+// Table row selectors to attempt (depending on the page, one of these will match)
 const ROW_SELECTOR_CANDIDATES = [
   'table tbody tr',
   'table tr:has(td)',
@@ -66,7 +66,7 @@ function parseNumber(text) {
   return cleaned ? parseInt(cleaned, 10) : NaN;
 }
 
-/** Ajker tarikh dui format e ferot dey: "July 15, 2026" ebong "Jul 15, 2026" (page e je format e thake) */
+/** Returns today's date in two formats: "July 15, 2026" and "Jul 15, 2026" (whichever matches the page format) */
 function getTodayDateStrings() {
   const now = new Date();
   const day = now.getDate();
@@ -77,20 +77,20 @@ function getTodayDateStrings() {
 }
 
 async function login(page) {
-  log('Login page e jacchi...');
+  log('Navigating to login page...');
   await page.goto(BASE_URL, { waitUntil: 'networkidle', timeout: NAV_TIMEOUT }).catch(async (e) => {
-    log(`goto warning: ${e.message} (tobuo continue korchi)`);
+    log(`goto warning: ${e.message} (continuing anyway)`);
   });
   await page.waitForTimeout(3000);
 
-  // Age check kori already Dashboard e ase kina (session valid thakle login form e naoi thakte pare)
+  // Check if already on Dashboard (if session is valid, the login form might not appear)
   const alreadyOnDashboard = await page
     .locator('text=Dashboard')
     .first()
     .isVisible()
     .catch(() => false);
   if (alreadyOnDashboard) {
-    log('Already Dashboard e asha geche (session valid), notun kore login form bhorte hobe na।');
+    log('Already on Dashboard (session valid), skipping login form submission.');
     return;
   }
 
@@ -115,40 +115,40 @@ async function login(page) {
   await loginBtn.click();
 
   await page.waitForSelector('text=Dashboard', { timeout: NAV_TIMEOUT }).catch(() => {});
-  log('Login successful (dashboard load hoyeche ধরে নিচ্ছি)।');
+  log('Login successful (assuming dashboard has loaded).');
 }
 
 async function goToGeneralizedCampaignList(page) {
-  log('Outreach Campaign > Generalized e navigate korchi...');
+  log('Navigating to Outreach Campaign > Generalized...');
   await page.getByText('Outreach Campaign', { exact: false }).click();
   await page.getByText('Generalized', { exact: true }).click();
   await page.getByText('Campaign List', { exact: true }).click().catch(() => {});
   await page.waitForSelector('text=Generalized Campaign List', { timeout: NAV_TIMEOUT });
 
-  // Table er data AJAX/API call diye load hoy, tai extra wait dorkar
+  // Table data loads via AJAX/API calls, requiring an extra wait
   await page.waitForLoadState('networkidle', { timeout: NAV_TIMEOUT }).catch(() => {});
   await page.waitForTimeout(2000);
   await page.waitForSelector('text=SMS', { timeout: NAV_TIMEOUT }).catch(() => {});
 }
 
-/** Je row selector ta kaj korche (count > 0 dey) seta khuje ber kore */
+/** Detects which row selector is working (returns count > 0) */
 async function detectRowSelector(page) {
   for (const sel of ROW_SELECTOR_CANDIDATES) {
     const count = await page.locator(sel).count().catch(() => 0);
     if (count > 0) {
-      log(`DEBUG: row selector "${sel}" diye ${count} ti row paoa gelo।`);
+      log(`DEBUG: Found ${count} rows using row selector "${sel}".`);
       return sel;
     }
   }
   const debugPath = path.resolve('./debug_no_rows.png');
   await page.screenshot({ path: debugPath, fullPage: true }).catch(() => {});
-  log(`DEBUG: kono selector e row paoa jay nai। Screenshot save -> ${debugPath}`);
+  log(`DEBUG: No row selector matched. Screenshot saved -> ${debugPath}`);
   return null;
 }
 
 /**
- * Table er shob row theke title, full row text, ebong index ferot dey.
- * AJKER DATE onujayi filter kore, sudhu aajker campaign gula rakhe.
+ * Extracts the title, full row text, and index from all table rows.
+ * Filters based on TODAY'S DATE to retain only today's campaigns.
  */
 async function getCampaignRows(page) {
   const rowSelector = await detectRowSelector(page);
@@ -157,7 +157,7 @@ async function getCampaignRows(page) {
   const rows = page.locator(rowSelector);
   const count = await rows.count();
   const todayStrings = getTodayDateStrings();
-  log(`DEBUG: ajker tarikh match korbe eigula diye -> ${todayStrings.join(' / ')}`);
+  log(`DEBUG: Matching today's date using -> ${todayStrings.join(' / ')}`);
 
   const list = [];
   for (let i = 0; i < count; i++) {
@@ -171,13 +171,13 @@ async function getCampaignRows(page) {
       list.push({ index: i, title });
     }
   }
-  log(`DEBUG: total row = ${count}, ajker date match kora row = ${list.length}`);
+  log(`DEBUG: Total rows = ${count}, rows matching today's date = ${list.length}`);
   return { rowSelector, rows: list };
 }
 
-/** Ekta row er "..." (three dots) menu theke Report e click kore */
-/** Page e ekই text (jemon "Report") onek jaygay thakte pare (protyek row er nijer hidden dropdown),
- * kintu sudhu ekhon je dropdown ta khola ache setai visible thakbe। Seta khuje ber kora hocche। */
+/** Clicks "Report" from the "..." (three dots) action menu of a specific row */
+/** Multiple instances of identical text (e.g., "Report") may exist on the page (inside hidden dropdowns for each row),
+ * but only the currently opened dropdown will be visible. This finds that visible element. */
 async function findVisibleByText(page, text, exact = true) {
   const options = page.getByText(text, { exact });
   const count = await options.count();
@@ -194,9 +194,9 @@ async function openReportForRow(page, rowSelector, rowIndex) {
   const rows = page.locator(rowSelector);
   const row = rows.nth(rowIndex);
 
-  // Age generic 'div' diye .last() korle row-er VETORER JEKONO nested div dhore fela hocchilo
-  // (Action cell na o hote pare)। Ekhon specifically cell-level element target kora hocche:
-  // MUI DataGrid hole role="gridcell", normal table hole td, na hole direct child div।
+  // Previously, using a generic 'div' with .last() selected ANY nested div inside the row
+  // (which might not be the Action cell). Now targeting specific cell-level elements:
+  // role="gridcell" for MUI DataGrid, td for normal tables, or fallback to direct child divs.
   let actionCell = row.locator('[role="gridcell"], [role="cell"]').last();
   if ((await actionCell.count()) === 0) {
     actionCell = row.locator('td').last();
@@ -205,9 +205,9 @@ async function openReportForRow(page, rowSelector, rowIndex) {
     actionCell = row.locator(':scope > div').last();
   }
 
-  // Bootstrap-style dropdown hole toggle button ei attribute/class gula te thake.
-  // Age amra bhul kore "dropdown-item" (jemon Details/Report, jeta lukano thake) dhore fella,
-  // tai ekhon specifically toggle button target kora hocche, dropdown-item ke বাদ diye.
+  // Bootstrap-style dropdown toggle buttons contain these attributes/classes.
+  // Previously, the script incorrectly targeted hidden "dropdown-item" elements (like Details/Report),
+  // so this explicitly targets the toggle button instead.
   let actionBtn = actionCell
     .locator(
       '[data-bs-toggle="dropdown"], [data-toggle="dropdown"], button.dropdown-toggle, [aria-haspopup="true"]'
@@ -215,25 +215,25 @@ async function openReportForRow(page, rowSelector, rowIndex) {
     .first();
 
   if ((await actionBtn.count()) === 0) {
-    // Fallback: j button gula dropdown-item na, tar moddhe prothom ta
+    // Fallback: the first button that is not a dropdown-item
     actionBtn = actionCell.locator('button:not(.dropdown-item)').first();
   }
 
   if ((await actionBtn.count()) === 0) {
     const allBtnCount = await actionCell.locator('button, [role="button"]').count();
-    log(`DEBUG: action cell e kono valid button paoa jay nai। Total button/[role=button] = ${allBtnCount}`);
+    log(`DEBUG: No valid action button found in action cell. Total button/[role=button] count = ${allBtnCount}`);
   }
 
-  // Table er nijer moddhe horizontal scroll thakte pare (column onek beshi), tai
-  // action button ta j cell e ache seta age visible area te niye asha hocche
+  // The table may contain horizontal scrolling (too many columns), so 
+  // the cell containing the action button is scrolled into the visible area first
   await actionCell.scrollIntoViewIfNeeded().catch(() => {});
   await actionBtn.scrollIntoViewIfNeeded().catch(() => {});
 
   await actionBtn.waitFor({ state: 'visible', timeout: NAV_TIMEOUT });
   await actionBtn.click();
 
-  // Onek row er nijer nijer hidden "Report" text thakte pare, tai je ta ekhon
-  // asholei visible (mane j dropdown ekhon khola) setai khuje ber kora hocche
+  // Multiple rows might contain hidden "Report" text, so this searches 
+  // for the one that is actually visible right now (inside the opened dropdown)
   let reportOption = null;
   const deadline = Date.now() + 10000;
   while (!reportOption && Date.now() < deadline) {
@@ -241,22 +241,22 @@ async function openReportForRow(page, rowSelector, rowIndex) {
     if (!reportOption) await sleep(300);
   }
   if (!reportOption) {
-    throw new Error('Visible "Report" option khuje paoa jay nai (dropdown open hoyeche kina check korun)।');
+    throw new Error('Visible "Report" option not found (verify if dropdown opened successfully).');
   }
   await reportOption.click();
 
   await page.waitForSelector('text=OUTREACH CAMPAIGN REPORT', { timeout: NAV_TIMEOUT });
 }
 
-/** Report page theke Target Volume number ber kore */
+/** Retrieves the Target Volume number from the Report page */
 async function readTargetVolume(page) {
   const container = page.locator('text=Target Volume').locator('..');
   const text = await container.innerText();
   return parseNumber(text.replace(/target volume/i, ''));
 }
 
-/** Reachability Details table/grid theke ekta specific label (jemon "Sms") wala row locator ber kore,
- * table hok ba div-based grid hok - dujon jonnoi try kora hocche */
+/** Locates a row with a specific label (e.g., "Sms") within the Reachability Details table/grid, 
+ * trying both standard table and div-based grid variations */
 async function findReachabilityRow(page, label) {
   const candidates = [
     `table tr:has-text("${label}")`,
@@ -275,9 +275,9 @@ async function findReachabilityRow(page, label) {
   return null;
 }
 
-/** Reachability Details table theke Sms row er Successful, Failed, Retry-button locator ferot dey */
+/** Extracts Successful count, Failed count, and the Retry button locator from the Sms row in Reachability Details */
 async function readSmsRow(page) {
-  // Reachability Details table load hote extra somoy lagte pare
+  // Reachability Details table might require extra time to load
   await page.waitForSelector('text=Reachability Details', { timeout: NAV_TIMEOUT }).catch(() => {});
   await page.waitForTimeout(1000);
 
@@ -285,7 +285,7 @@ async function readSmsRow(page) {
   if (!smsRow) {
     const debugPath = path.resolve(`./debug_no_sms_row_${Date.now()}.png`);
     await page.screenshot({ path: debugPath, fullPage: true }).catch(() => {});
-    throw new Error(`Reachability Details er "Sms" row khuje paoa jay nai। Screenshot -> ${debugPath}`);
+    throw new Error(`"Sms" row not found under Reachability Details. Screenshot -> ${debugPath}`);
   }
   await smsRow.scrollIntoViewIfNeeded().catch(() => {});
 
@@ -305,8 +305,8 @@ async function goBackToList(page) {
   await page.waitForSelector('text=Generalized Campaign List', { timeout: NAV_TIMEOUT });
 }
 
-/** Ekbar report page e giye current obostha check kore, dorkar hole retry click kore,
- * ebong campaign er current status ferot dey: 'pending' | 'done' | 'needs_retry' */
+/** Checks the current status from the report page, clicks retry if required, 
+ * and returns the status: 'pending' | 'done' | 'needs_retry' */
 async function checkAndActOnCampaign(page, campaignTitle) {
   const targetVolume = await readTargetVolume(page);
   const { successful, failed, retryBtn } = await readSmsRow(page);
@@ -315,25 +315,25 @@ async function checkAndActOnCampaign(page, campaignTitle) {
     `[${campaignTitle}] Successful=${successful} Failed=${failed} Total=${total} / Target=${targetVolume}`
   );
 
-  // Target volume er soman OTOBA thik 1 kom hole "reached" dhora hobe (allowed tolerance = 1)।
-  // Erokom na hoye eta theke beshi kom thakle (mane 2+ kom) - ekhono "pending", retry hobe na।
+  // Reaching target volume or exactly 1 less is considered "reached" (allowed tolerance = 1).
+  // If it falls shorter than this (i.e., 2+ short), it remains "pending" and no retry is triggered.
   const effectiveTarget = targetVolume - 1;
 
   if (Number.isNaN(targetVolume) || total < effectiveTarget) {
-    log(`[${campaignTitle}] Target volume ekhono pouchay nai (allowed tolerance -1 shoho o kom)। Porer round e abar check hobe।`);
+    log(`[${campaignTitle}] Target volume not reached yet (even with -1 tolerance applied). Will check again next round.`);
     return 'pending';
   }
 
   if (failed === 0) {
-    log(`[${campaignTitle}] Total target pouchese r Failed = 0। Ei campaign COMPLETE, r kokhono check hobe na। ✅`);
+    log(`[${campaignTitle}] Target reached and Failed = 0. Campaign COMPLETE, skipping future checks. ✅`);
     return 'done';
   }
 
-  log(`[${campaignTitle}] Target pouche geche kintu Failed=${failed}। Retry click korchi...`);
+  log(`[${campaignTitle}] Target reached but Failed=${failed}. Clicking Retry...`);
   await retryBtn.click();
 
-  // Retry click korar por "Do you want to Retry sms" type ekta confirmation popup ashe,
-  // "Yes" e click korte hobe confirm korar jonno
+  // A confirmation modal like "Do you want to Retry sms" appears after clicking retry; 
+  // clicking "Yes" confirms the action.
   const yesBtn = page.getByRole('button', { name: /^yes$/i }).first();
   const yesAppeared = await yesBtn
     .waitFor({ state: 'visible', timeout: 8000 })
@@ -341,18 +341,18 @@ async function checkAndActOnCampaign(page, campaignTitle) {
     .catch(() => false);
   if (yesAppeared) {
     await yesBtn.click();
-    log(`[${campaignTitle}] Confirmation popup e "Yes" click kora holo।`);
+    log(`[${campaignTitle}] Clicked "Yes" on confirmation popup.`);
   } else {
-    log(`[${campaignTitle}] Kono confirmation popup dekha jay nai, retry sorasori hoye gele hobe।`);
+    log(`[${campaignTitle}] No confirmation popup appeared; assuming retry processed directly.`);
   }
 
-  log(`[${campaignTitle}] Retry click kora holo।`);
+  log(`[${campaignTitle}] Retry initiated.`);
   return 'needs_retry';
 }
 
 async function main() {
   if (!LOGIN_USERNAME || !LOGIN_PASSWORD) {
-    console.error('LOGIN_USERNAME / LOGIN_PASSWORD .env file e set korun (.env.example dekhun)।');
+    console.error('Please set LOGIN_USERNAME / LOGIN_PASSWORD in the .env file (refer to .env.example).');
     process.exit(1);
   }
 
@@ -360,7 +360,7 @@ async function main() {
 
   let context;
   if (fs.existsSync(storageStatePath)) {
-    log('Purono session pawa gelo, seta diye context khulchi (re-login lagbe na)।');
+    log('Existing session found, opening context with saved state (skipping login).');
     context = await browser.newContext({ storageState: storageStatePath, viewport: { width: 1920, height: 1080 } });
   } else {
     context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
@@ -377,28 +377,28 @@ async function main() {
   if (!alreadyLoggedIn) {
     await login(page);
     await context.storageState({ path: storageStatePath });
-    log(`Session save kora holo -> ${storageStatePath}`);
+    log(`Session saved -> ${storageStatePath}`);
   } else {
-    log('Already logged in (saved session kaj korche)।');
+    log('Already logged in (reusing saved session).');
   }
 
   await goToGeneralizedCampaignList(page);
   const { rowSelector, rows } = await getCampaignRows(page);
-  log(`Ajker date er ${rows.length} ti campaign row track kora hobe।`);
+  log(`Tracking ${rows.length} campaign rows matching today's date.`);
 
   if (!rowSelector || rows.length === 0) {
-    log('Kono ajker campaign paoa jay nai, othoba row selector detect kora jay nai। Script bondho korchi।');
+    log('No campaigns found for today or failed to detect row selector. Stopping script.');
     await browser.close();
     return;
   }
 
-  // Protyek campaign er current status track kora hocche: 'pending' | 'needs_retry' | 'done'
+  // Tracking current state of each campaign: 'pending' | 'needs_retry' | 'done'
   const campaignState = {};
   for (const row of rows) campaignState[row.title] = 'pending';
 
-  // ROUND-ROBIN LOOP: ekbar shob campaign ghure ashbe (ekta check + dorkar hole ekta retry click),
-  // 'done' (target pouchese + failed=0) hoye gele oi campaign ke r kokhono check kora hobe na।
-  // Shob campaign 'done' na hoya porjonto round er por round cholte thakbe।
+  // ROUND-ROBIN LOOP: Evaluates all campaigns in a round (checks status + triggers retry if needed).
+  // Campaigns marked as 'done' (target met + failed=0) are excluded from future rounds.
+  // Continues round after round until all campaigns are 'done'.
   while (true) {
     let anyNotDone = false;
     let anyNeedsRetry = false;
@@ -410,11 +410,11 @@ async function main() {
       try {
         log(`--- Checking: "${row.title}" (status: ${campaignState[row.title]}) ---`);
 
-        // List e fire ashar por row order/count change hote pare, tai title diye abar khuje ber kora hocche
+        // Row order/count might change after returning to the list, so refetching by title
         const { rowSelector: freshSelector, rows: freshRows } = await getCampaignRows(page);
         const match = freshRows.find((r) => r.title === row.title);
         if (!match) {
-          log(`[${row.title}] Ajker list e ar khuje paoa jacche na, skip korchi।`);
+          log(`[${row.title}] No longer visible in today's list, skipping.`);
           continue;
         }
 
@@ -430,24 +430,24 @@ async function main() {
         log(`[${row.title}] ERROR: ${err.message}`);
         const errShotPath = path.resolve(`./debug_error_${Date.now()}.png`);
         await page.screenshot({ path: errShotPath, fullPage: true }).catch(() => {});
-        log(`DEBUG: error hoyar somoy er screenshot -> ${errShotPath}`);
+        log(`DEBUG: Screenshot at moment of error -> ${errShotPath}`);
         await page.goto(BASE_URL, { waitUntil: 'domcontentloaded' }).catch(() => {});
         await goToGeneralizedCampaignList(page).catch(() => {});
       }
     }
 
     if (!anyNotDone) {
-      log('Ajker SHOB campaign COMPLETE (target volume pouchese + Failed=0)। Script bondho korchi। ✅');
+      log('ALL campaigns for today are COMPLETE (target volume met + Failed=0). Stopping script. ✅');
       break;
     }
 
-    // Kono campaign e retry dorkar hole druto abar check hobe (RETRY_MS), na hole normal interval (NORMAL_MS)
+    // If any campaign requires a retry, switch to a shorter interval (RETRY_MS), otherwise use standard interval (NORMAL_MS)
     const waitMs = anyNeedsRetry ? RETRY_MS : NORMAL_MS;
-    log(`Ek round shesh। ${Math.round(waitMs / 60000)} min por porer round shuru hobe।`);
+    log(`Round complete. Next round starts in ${Math.round(waitMs / 60000)} min.`);
     await sleep(waitMs);
   }
 
-  log('Browser bondho korchi।');
+  log('Closing browser.');
   await browser.close();
 }
 
